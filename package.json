@@ -1,0 +1,18 @@
+{
+  "name": "kerbaloc-proxy",
+  "private": true,
+  "version": "0.1.0",
+  "description": "KerbaLoc 익명 업로드 프록시 — 계정 없이 번역팩을 kerbaloc-db PR로 제출",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.8.19",
+    "@cloudflare/workers-types": "^5.20260816.1",
+    "typescript": "^5.5.0",
+    "vitest": "~3.2.0",
+    "wrangler": "^4.0.0"
+  }
+}
