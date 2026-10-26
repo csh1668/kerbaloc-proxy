@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prBody, sanitizeForPr, validateSubmit } from "../src/validate";
+import { batchPrBody, prBody, sanitizeForPr, validateBatch, validateSubmit } from "../src/validate";
 
 function goodReq() {
   return {
@@ -56,6 +56,75 @@ describe("validateSubmit", () => {
     const r2 = goodReq();
     (r2 as any).nick = "";
     expect(validateSubmit(r2).length).toBeGreaterThan(0);
+  });
+});
+
+function goodPack(modId = "CommunityResourcePack") {
+  const { schema, nick, ...pack } = goodReq();
+  return { ...pack, modId };
+}
+
+function goodBatch() {
+  return {
+    schema: "kerbaloc/submit-batch@1",
+    nick: "홍길동",
+    packs: [goodPack("ModA"), goodPack("ModB")],
+  };
+}
+
+describe("validateBatch", () => {
+  it("정상 일괄 요청 통과", () => {
+    expect(validateBatch(goodBatch())).toEqual([]);
+  });
+
+  it("잘못된 schema 거부", () => {
+    const r = goodBatch();
+    (r as any).schema = "kerbaloc/submit@1";
+    expect(validateBatch(r).some((e) => e.includes("schema"))).toBe(true);
+  });
+
+  it("packs 비어 있으면 거부", () => {
+    const r = goodBatch();
+    r.packs = [];
+    expect(validateBatch(r).some((e) => e.includes("packs"))).toBe(true);
+  });
+
+  it("팩 수 상한", () => {
+    const r = goodBatch();
+    r.packs = Array.from({ length: 101 }, (_, i) => goodPack(`Mod${i}`));
+    expect(validateBatch(r).some((e) => e.includes("팩 수 초과"))).toBe(true);
+  });
+
+  it("중복 (modId, variantId) 거부", () => {
+    const r = goodBatch();
+    r.packs = [goodPack("ModA"), goodPack("ModA")];
+    expect(validateBatch(r).some((e) => e.includes("중복 팩"))).toBe(true);
+  });
+
+  it("팩별 오류에 모드 라벨 포함", () => {
+    const r = goodBatch();
+    (r.packs[1] as any).files = [r.packs[1].files[1]]; // pack.json 누락
+    expect(validateBatch(r).some((e) => e.includes("packs[ModB]") && e.includes("pack.json"))).toBe(
+      true,
+    );
+  });
+
+  it("경로 이탈은 팩 내부에서도 거부", () => {
+    const r = goodBatch();
+    r.packs[0].files.push({ path: "../evil.cfg", contentBase64: btoa("x") });
+    expect(validateBatch(r).some((e) => e.includes("허용되지 않은 경로"))).toBe(true);
+  });
+});
+
+describe("batchPrBody", () => {
+  it("모든 팩이 표에 나열되고 닉네임 새니타이즈", () => {
+    const r = goodBatch();
+    (r as any).nick = "a@b";
+    const body = batchPrBody(r as any);
+    expect(body).toContain("ModA");
+    expect(body).toContain("ModB");
+    expect(body).toContain("2개 모드");
+    expect(body).not.toContain("a@b");
   });
 });
 

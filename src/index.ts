@@ -1,9 +1,15 @@
 // kerbaloc-proxy — 계정 없는 번역팩 공유의 서버 측 대행자.
 // Worker는 팩 내용을 파싱하지 않는다(표면 검증만) — 내용 검증은 kerbaloc-db CI 담당.
 
-import { createSubmissionPr } from "./github";
+import { createBatchSubmissionPr, createSubmissionPr } from "./github";
 import type { RateLimiter } from "./ratelimit";
-import { LIMITS, validateSubmit, type SubmitRequest } from "./validate";
+import {
+  LIMITS,
+  validateBatch,
+  validateSubmit,
+  type BatchSubmitRequest,
+  type SubmitRequest,
+} from "./validate";
 
 export { RateLimiter } from "./ratelimit";
 
@@ -57,9 +63,9 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/v1/submit") {
       if (!env.GH_PAT) return json(503, { error: "uploads_disabled" });
-      // 본문 크기 가드 (base64 팽창 고려 3.5MB)
+      // 본문 크기 가드 (base64 팽창 고려 — 일괄 20MiB 디코드 기준 30MB)
       const len = Number(request.headers.get("content-length") ?? "0");
-      if (len > 3_500_000) return json(413, { error: "too_large" });
+      if (len > 30_000_000) return json(413, { error: "too_large" });
 
       let body: unknown;
       try {
@@ -67,9 +73,13 @@ export default {
       } catch {
         return json(400, { error: "invalid_json" });
       }
-      const errors = validateSubmit(body);
+      const isBatch =
+        typeof body === "object" &&
+        body !== null &&
+        (body as { schema?: unknown }).schema === "kerbaloc/submit-batch@1";
+      if (!isBatch && len > 3_500_000) return json(413, { error: "too_large" });
+      const errors = isBatch ? validateBatch(body) : validateSubmit(body);
       if (errors.length > 0) return json(400, { error: "validation_failed", details: errors });
-      const req = body as SubmitRequest;
 
       const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
       const limiter = env.RATE_LIMITER.getByName("global");
@@ -77,7 +87,9 @@ export default {
       if (denied) return json(429, { error: "rate_limited", message: denied });
 
       try {
-        const result = await createSubmissionPr(env.GH_PAT, env.REPO, req, ulid());
+        const result = isBatch
+          ? await createBatchSubmissionPr(env.GH_PAT, env.REPO, body as BatchSubmitRequest, ulid())
+          : await createSubmissionPr(env.GH_PAT, env.REPO, body as SubmitRequest, ulid());
         return json(201, result);
       } catch (e) {
         console.log("submit_failed", String(e).slice(0, 300));

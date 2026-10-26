@@ -22,10 +22,30 @@ export interface SubmitRequest {
   files: SubmitFile[];
 }
 
+/** 일괄 제출의 팩 하나 — SubmitRequest에서 schema/nick/note를 뺀 것. */
+export interface BatchPack {
+  modId: string;
+  variantId: string;
+  keysTranslated: number;
+  keysTarget: number;
+  srcSha256: string;
+  model?: string;
+  files: SubmitFile[];
+}
+
+export interface BatchSubmitRequest {
+  schema: string; // "kerbaloc/submit-batch@1"
+  nick: string;
+  note?: string;
+  packs: BatchPack[];
+}
+
 export const LIMITS = {
   maxFiles: 8,
-  maxTotalDecodedBytes: 2 * 1024 * 1024, // 2 MiB
+  maxTotalDecodedBytes: 2 * 1024 * 1024, // 2 MiB (팩당)
   maxNoteChars: 500,
+  maxPacks: 100,
+  maxBatchDecodedBytes: 20 * 1024 * 1024, // 20 MiB (일괄 전체)
 } as const;
 
 const PATH_RE = /^(pack\.json|Localization\/[A-Za-z0-9._-]+\.cfg|Patches\/[A-Za-z0-9._-]+\.cfg)$/;
@@ -42,6 +62,48 @@ function decodedLen(b64: string): number {
 
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
+/** 팩 하나의 필드·파일 검증. label은 오류 메시지 접두(일괄 제출 시 팩 구분용).
+ *  반환: 디코드 총 바이트 (일괄 상한 계산용). */
+function validatePackFields(p: Partial<BatchPack>, errors: string[], label = ""): number {
+  if (typeof p.modId !== "string" || !MOD_ID_RE.test(p.modId)) errors.push(`${label}modId 형식 위반`);
+  if (typeof p.variantId !== "string" || !VARIANT_RE.test(p.variantId))
+    errors.push(`${label}variantId 형식 위반 (YYYY-MM-DD-method-nick)`);
+  if (typeof p.srcSha256 !== "string" || !SRC_HASH_RE.test(p.srcSha256))
+    errors.push(`${label}srcSha256 형식 위반`);
+  if (!Number.isInteger(p.keysTranslated) || !Number.isInteger(p.keysTarget))
+    errors.push(`${label}keysTranslated/keysTarget는 정수`);
+
+  if (!Array.isArray(p.files) || p.files.length === 0) {
+    errors.push(`${label}files 비어 있음`);
+    return 0;
+  }
+  if (p.files.length > LIMITS.maxFiles) errors.push(`${label}파일 수 초과 (≤${LIMITS.maxFiles})`);
+  let total = 0;
+  const seen = new Set<string>();
+  let hasPackJson = false;
+  let hasCfg = false;
+  for (const f of p.files) {
+    if (typeof f?.path !== "string" || !PATH_RE.test(f.path)) {
+      errors.push(`${label}허용되지 않은 경로: ${String(f?.path).slice(0, 80)}`);
+      continue;
+    }
+    if (seen.has(f.path)) errors.push(`${label}중복 경로: ${f.path}`);
+    seen.add(f.path);
+    if (f.path === "pack.json") hasPackJson = true;
+    if (f.path.startsWith("Localization/")) hasCfg = true;
+    if (typeof f.contentBase64 !== "string" || !B64_RE.test(f.contentBase64)) {
+      errors.push(`${label}${f.path}: base64 아님`);
+      continue;
+    }
+    total += decodedLen(f.contentBase64);
+  }
+  if (!hasPackJson) errors.push(`${label}pack.json 필수`);
+  if (!hasCfg) errors.push(`${label}Localization/*.cfg 필수`);
+  if (total > LIMITS.maxTotalDecodedBytes)
+    errors.push(`${label}총 크기 초과: ${total}B > ${LIMITS.maxTotalDecodedBytes}B`);
+  return total;
+}
+
 /** 오류 메시지 목록 반환. 빈 배열 = 통과. */
 export function validateSubmit(req: unknown): string[] {
   const errors: string[] = [];
@@ -49,45 +111,43 @@ export function validateSubmit(req: unknown): string[] {
   const r = req as Partial<SubmitRequest>;
 
   if (r.schema !== "kerbaloc/submit@1") errors.push("schema는 kerbaloc/submit@1 이어야 함");
-  if (typeof r.modId !== "string" || !MOD_ID_RE.test(r.modId)) errors.push("modId 형식 위반");
-  if (typeof r.variantId !== "string" || !VARIANT_RE.test(r.variantId))
-    errors.push("variantId 형식 위반 (YYYY-MM-DD-method-nick)");
   if (typeof r.nick !== "string" || !NICK_RE.test(r.nick)) errors.push("닉네임 형식 위반 (1~24자)");
   if (r.note !== undefined && (typeof r.note !== "string" || r.note.length > LIMITS.maxNoteChars))
     errors.push(`note는 ${LIMITS.maxNoteChars}자 이하`);
-  if (typeof r.srcSha256 !== "string" || !SRC_HASH_RE.test(r.srcSha256))
-    errors.push("srcSha256 형식 위반");
-  if (!Number.isInteger(r.keysTranslated) || !Number.isInteger(r.keysTarget))
-    errors.push("keysTranslated/keysTarget는 정수");
+  validatePackFields(r, errors);
+  return errors;
+}
 
-  if (!Array.isArray(r.files) || r.files.length === 0) {
-    errors.push("files 비어 있음");
+/** 일괄 제출(kerbaloc/submit-batch@1) 검증. 빈 배열 = 통과. */
+export function validateBatch(req: unknown): string[] {
+  const errors: string[] = [];
+  if (typeof req !== "object" || req === null) return ["본문이 JSON 객체가 아님"];
+  const r = req as Partial<BatchSubmitRequest>;
+
+  if (r.schema !== "kerbaloc/submit-batch@1")
+    errors.push("schema는 kerbaloc/submit-batch@1 이어야 함");
+  if (typeof r.nick !== "string" || !NICK_RE.test(r.nick)) errors.push("닉네임 형식 위반 (1~24자)");
+  if (r.note !== undefined && (typeof r.note !== "string" || r.note.length > LIMITS.maxNoteChars))
+    errors.push(`note는 ${LIMITS.maxNoteChars}자 이하`);
+  if (!Array.isArray(r.packs) || r.packs.length === 0) {
+    errors.push("packs 비어 있음");
     return errors;
   }
-  if (r.files.length > LIMITS.maxFiles) errors.push(`파일 수 초과 (≤${LIMITS.maxFiles})`);
+  if (r.packs.length > LIMITS.maxPacks) {
+    errors.push(`팩 수 초과 (≤${LIMITS.maxPacks})`);
+    return errors;
+  }
   let total = 0;
   const seen = new Set<string>();
-  let hasPackJson = false;
-  let hasCfg = false;
-  for (const f of r.files) {
-    if (typeof f?.path !== "string" || !PATH_RE.test(f.path)) {
-      errors.push(`허용되지 않은 경로: ${String(f?.path).slice(0, 80)}`);
-      continue;
-    }
-    if (seen.has(f.path)) errors.push(`중복 경로: ${f.path}`);
-    seen.add(f.path);
-    if (f.path === "pack.json") hasPackJson = true;
-    if (f.path.startsWith("Localization/")) hasCfg = true;
-    if (typeof f.contentBase64 !== "string" || !B64_RE.test(f.contentBase64)) {
-      errors.push(`${f.path}: base64 아님`);
-      continue;
-    }
-    total += decodedLen(f.contentBase64);
+  for (const p of r.packs) {
+    const label = `packs[${p?.modId ?? "?"}]: `;
+    total += validatePackFields(p ?? {}, errors, label);
+    const key = `${p?.modId}/${p?.variantId}`;
+    if (seen.has(key)) errors.push(`중복 팩: ${key}`);
+    seen.add(key);
   }
-  if (!hasPackJson) errors.push("pack.json 필수");
-  if (!hasCfg) errors.push("Localization/*.cfg 필수");
-  if (total > LIMITS.maxTotalDecodedBytes)
-    errors.push(`총 크기 초과: ${total}B > ${LIMITS.maxTotalDecodedBytes}B`);
+  if (total > LIMITS.maxBatchDecodedBytes)
+    errors.push(`일괄 총 크기 초과: ${total}B > ${LIMITS.maxBatchDecodedBytes}B`);
   return errors;
 }
 
@@ -101,6 +161,29 @@ export function sanitizeForPr(s: string): string {
     .replace(/(close[sd]?|fix(e[sd])?|resolve[sd]?)(\s+#)/gi, `$1${ZWSP}$3`)
     .replace(/[`<>|[\]]/g, (c) => `\\${c}`)
     .slice(0, 1000);
+}
+
+export function batchPrBody(r: BatchSubmitRequest): string {
+  const nick = sanitizeForPr(r.nick);
+  const note = r.note ? `\n### 기여자 메모\n> ${sanitizeForPr(r.note)}\n` : "";
+  const rows = r.packs
+    .map(
+      (p) =>
+        `| \`${p.modId}\` | \`${p.variantId}\` | \`${p.model ?? "unknown"}\` | ${p.keysTranslated} / ${p.keysTarget} | \`${p.srcSha256.slice(0, 22)}…\` |`,
+    )
+    .join("\n");
+  return `## 번역팩 일괄 업로드 (익명 프록시 자동 생성) — ${r.packs.length}개 모드
+
+기여자 닉네임: ${nick}
+
+| 모드 | 변형 | 모델 | 커버리지 (신고값·미검증) | 소스 해시 |
+|---|---|---|---|---|
+${rows}
+${note}
+### 검수자 안내
+- 익명 프록시 경유 일괄 제출 — 닉네임은 자기 신고값입니다.
+- CI 검증(cfg 라운드트립·스키마) 통과 후 머지하세요. 일부 팩만 부적절하면 해당 경로만 지우고 머지해도 됩니다.
+`;
 }
 
 export function prBody(r: SubmitRequest): string {
