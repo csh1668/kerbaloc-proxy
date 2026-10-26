@@ -85,7 +85,7 @@ export async function createSubmissionPr(
 function b64ToUtf8(b64: string): string {
   const bin = atob(b64);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
 }
 
 /** 여러 팩을 한 브랜치·한 커밋·한 PR로 제출.
